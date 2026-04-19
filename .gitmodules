@@ -1,0 +1,3 @@
+[submodule "distill-lagat"]
+	path = traj-collection/distill-lagat
+	url = https://github.com/proroklab/distill-lagat
