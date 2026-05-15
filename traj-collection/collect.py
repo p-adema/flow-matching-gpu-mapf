@@ -21,6 +21,7 @@ import csv
 import numpy as np
 from tqdm import tqdm
 from loguru import logger
+import pogema
 
 import hydra
 from hydra.utils import instantiate
@@ -54,9 +55,10 @@ def monkeypatch_lagat():
 monkeypatch_lagat()
 
 
-def save_trajectory(all_observations, out_path: str | Path):
-    assert len(all_observations[0]) < 254, "Currently using uint8 storage"
+def save_trajectory(all_observations, all_actions, out_path: str | Path):
+    assert len(all_observations[0]) + 2 <= 255, "Currently using uint8 storage"
     obstacles: npt.NDArray = all_observations[0][0]["global_obstacles"]
+    all_actions = np.array(all_actions)
     obstacles = obstacles.astype(np.uint8)
     timesteps = len(all_observations)
 
@@ -67,11 +69,15 @@ def save_trajectory(all_observations, out_path: str | Path):
         goal[x, y] = a
 
     traj = obstacles[None].repeat(timesteps, axis=0)
+    act = np.full_like(traj, 5)
     for t, obs_t in enumerate(all_observations):
-        for a, obs_a in enumerate(obs_t, start=2):
+        for a, obs_a in enumerate(obs_t):
             x, y = obs_a["global_xy"]
+            action = all_actions[t, a]
             assert traj[t, x, y] == 0, "Can't be in a wall!"
-            traj[t, x, y] = a
+            assert action in (0, 1, 2, 3, 4), "Invalid action!"
+            traj[t, x, y] = a + 2  # 0 = free, 1 = wall, 2+ = agent
+            act[t, x, y] = action
 
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -79,6 +85,7 @@ def save_trajectory(all_observations, out_path: str | Path):
         with h5py.File(out_path, "w") as out_file:
             out_file["goal"] = goal
             out_file["traj"] = traj
+            out_file["act"] = act
     except KeyboardInterrupt:
         out_path.unlink(missing_ok=True)
         raise
@@ -97,7 +104,7 @@ def main(cfg):
     expert = instantiate(cfg.expert)
     grid_config_generator = instantiate(cfg.grid_config)
 
-    logger.info(f"start solving {cfg.num_samples} instances")
+    logger.info(f"start solving {cfg.num_samples} instances (seed {cfg.seed})")
     result_file_num = 0
     num_data = 0
     num_success = 0
@@ -121,11 +128,60 @@ def main(cfg):
             ],
         )
         csv_writer.writeheader()
+        grid_config = pogema.GridConfig(
+            #             map="""
+            # ....#...
+            # ....#...
+            # ........
+            # ....#...
+            # #.###...
+            # ....##.#
+            # ....#...
+            # ........
+            # """,
+            # num_agents=4,
+            # observation_type="MAPF",
+            # on_target="nothing",
+            # collision_system="soft",
+            # max_episode_steps=32,
+            map="""
+    #########################
+    #.....#...........#.....#
+    #..##...##..#.##..#.#.#.#
+    #..##.#.#.#.#.###.#.###.#
+    #.##..#.###.#.##..#.#.#.#
+    #.....#.....#...........#
+    ###.###.#######.######.##
+    #.....#.....#.....#.....#
+    #.#.#.#.###.#.###...###.#
+    #..##.#.###.#.#.#.#.#.#.#
+    #..##...###.#.###.#.###.#
+    #.....#...........#.....#
+    #####.####.######.#####.#
+    #.....#.....#.....#.....#
+    #..#..#..##.#..#..#.##..#
+    #.#.#...###.#..##.#..##.#
+    #..#..#.......#.#...###.#
+    #.....#.....#.....#.....#
+    #.#####.#########.#####.#
+    #...........#.....#.....#
+    #.##..#..##.#.##.....##.#
+    #.###.#.#.#.#..##.#.#...#
+    #.###.#.#.#...###.#..##.#
+    #.....#.....#.....#.....#
+    #########################
+    """,
+            num_agents=96,
+            observation_type="MAPF",
+            on_target="nothing",
+            collision_system="soft",
+            max_episode_steps=100,
+        )
         with tqdm(total=cfg.num_samples) as pbar:
             while num_success < cfg.num_samples:
                 num_instances += 1
                 seed = rng.integers(np.iinfo(np.int64).max)
-                grid_config = grid_config_generator(seed)
+                # grid_config = grid_config_generator(seed)
                 env, all_actions, all_observations, all_terminated = run_expert(
                     expert,
                     grid_config=grid_config,
@@ -147,11 +203,16 @@ def main(cfg):
                         **quality,
                     }
                 )
+                csv_file.flush()
 
                 success = quality["solved"]
                 if success:
                     num_data += len(all_observations)
-                    save_trajectory(all_observations, f"{log_dir}/data/{num_success}.h5")
+                    save_trajectory(
+                        all_observations,
+                        all_actions,
+                        f"{log_dir}/data/{num_success}.h5",
+                    )
                     num_success += 1
                 pbar.set_postfix(
                     success_rate=f"{num_success / num_instances:.2f}",
