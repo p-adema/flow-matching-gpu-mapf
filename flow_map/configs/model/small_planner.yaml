@@ -1,0 +1,17 @@
+name: small_planner
+type: ddit
+hidden_size: 768
+cond_dim: 128
+length: 1024
+n_blocks: 4
+n_heads: 8
+scale_by_sigma: True
+dropout: 0.1
+tie_word_embeddings: False
+vocab_lookup: True
+space_kernel: [5, 5, 5]
+time_kernel: [9, 3, 3]
+fixed_shape: [80, 32, 32]
+n_agents: 32
+n_actions: 5
+checkpoint: True

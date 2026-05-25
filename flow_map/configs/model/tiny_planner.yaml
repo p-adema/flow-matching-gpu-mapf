@@ -1,0 +1,17 @@
+name: tiny_planner
+type: ddit
+hidden_size: 512
+cond_dim: 128
+length: 1024
+n_blocks: 4
+n_heads: 4
+scale_by_sigma: True
+dropout: 0.1
+tie_word_embeddings: False
+vocab_lookup: True
+space_kernel: [3, 3, 3]
+time_kernel: [5, 1, 1]
+fixed_shape: [16, 8, 8]
+n_agents: 4
+n_actions: 5
+checkpoint: True
