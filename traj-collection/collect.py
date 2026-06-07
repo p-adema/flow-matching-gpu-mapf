@@ -5,18 +5,6 @@ The collection mechanism is based on distill-lagat/scripts/collect_expert_trajec
 with some modifications on what data is saved.
 """
 
-# uv configuration (only this file needs lagat as a dependency)
-# /// script
-# requires-python = "==3.12.*"
-# dependencies = [
-#     "lagat",
-#     "h5py>=3.16.0",
-# ]
-#
-# [tool.uv.sources]
-# lagat = { path = "distill-lagat" }
-# ///
-
 import csv
 import numpy as np
 from tqdm import tqdm
@@ -40,12 +28,13 @@ def monkeypatch_lagat():
     proj_path = Path(__file__).parent / "distill-lagat" / "pyproject.toml"
     proj_path = proj_path.resolve(strict=True)
     assert proj_path.exists(), "Make sure to clone submodules"
-    proj_path.write_text(
-        proj_path.read_text().replace(
-            """torch = { index = "pytorch-cu130" }""",
-            """torch = { index = "pytorch-cu130", marker = "sys_platform != 'darwin'" }""",
-        )
+    orig_proj = proj_path.read_text()
+    bad_torch = """torch = { index = "pytorch-cu130" }"""
+    darwin_torch = (
+        """torch = { index = "pytorch-cu130", marker = "sys_platform != 'darwin'" }"""
     )
+    if bad_torch in orig_proj:
+        proj_path.write_text(orig_proj.replace(bad_torch, darwin_torch))
 
     from lagat.interfaces import cpp_build_config
 
@@ -55,7 +44,7 @@ def monkeypatch_lagat():
 monkeypatch_lagat()
 
 
-def save_trajectory(all_observations, all_actions, out_path: str | Path):
+def save_trajectory(all_observations, all_actions, out_path: str | Path, idx: int):
     assert len(all_observations[0]) + 2 <= 255, "Currently using uint8 storage"
     obstacles: npt.NDArray = all_observations[0][0]["global_obstacles"]
     all_actions = np.array(all_actions)
@@ -82,10 +71,11 @@ def save_trajectory(all_observations, all_actions, out_path: str | Path):
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        with h5py.File(out_path, "w") as out_file:
-            out_file["goal"] = goal
-            out_file["traj"] = traj
-            out_file["act"] = act
+        with h5py.File(out_path, "a") as out_file:
+            item = out_file.create_group(str(idx))
+            item["goal"] = goal
+            item["traj"] = traj
+            item["act"] = act
     except KeyboardInterrupt:
         out_path.unlink(missing_ok=True)
         raise
@@ -144,63 +134,91 @@ def main(cfg):
             # on_target="nothing",
             # collision_system="soft",
             # max_episode_steps=32,
-            map="""
-    #########################
-    #.....#...........#.....#
-    #..##...##..#.##..#.#.#.#
-    #..##.#.#.#.#.###.#.###.#
-    #.##..#.###.#.##..#.#.#.#
-    #.....#.....#...........#
-    ###.###.#######.######.##
-    #.....#.....#.....#.....#
-    #.#.#.#.###.#.###...###.#
-    #..##.#.###.#.#.#.#.#.#.#
-    #..##...###.#.###.#.###.#
-    #.....#...........#.....#
-    #####.####.######.#####.#
-    #.....#.....#.....#.....#
-    #..#..#..##.#..#..#.##..#
-    #.#.#...###.#..##.#..##.#
-    #..#..#.......#.#...###.#
-    #.....#.....#.....#.....#
-    #.#####.#########.#####.#
-    #...........#.....#.....#
-    #.##..#..##.#.##.....##.#
-    #.###.#.#.#.#..##.#.#...#
-    #.###.#.#.#...###.#..##.#
-    #.....#.....#.....#.....#
-    #########################
-    """,
-            num_agents=96,
             #         map="""
-            # ####################
-            # #..................#
-            # #..................#
-            # #..................#
-            # #..................#
-            # #..................#
-            # #..................#
-            # #..................#
-            # #..................#
-            # #..................#
-            # #..................#
-            # #..................#
-            # #..................#
-            # #..................#
-            # #..................#
-            # #..................#
-            # #..................#
-            # #..................#
-            # #..................#
-            # ####################
+            # #########################
+            # #.....#...........#.....#
+            # #..##...##..#.##..#.#.#.#
+            # #..##.#.#.#.#.###.#.###.#
+            # #.##..#.###.#.##..#.#.#.#
+            # #.....#.....#...........#
+            # ###.###.#######.######.##
+            # #.....#.....#.....#.....#
+            # #.#.#.#.###.#.###...###.#
+            # #..##.#.###.#.#.#.#.#.#.#
+            # #..##...###.#.###.#.###.#
+            # #.....#...........#.....#
+            # #####.####.######.#####.#
+            # #.....#.....#.....#.....#
+            # #..#..#..##.#..#..#.##..#
+            # #.#.#...###.#..##.#..##.#
+            # #..#..#.......#.#...###.#
+            # #.....#.....#.....#.....#
+            # #.#####.#########.#####.#
+            # #...........#.....#.....#
+            # #.##..#..##.#.##.....##.#
+            # #.###.#.#.#.#..##.#.#...#
+            # #.###.#.#.#...###.#..##.#
+            # #.....#.....#.....#.....#
+            # #########################
             # """,
-            #         num_agents=32,
+            #         num_agents=96,
+            map="""
+    ....................
+    ....................
+    ....................
+    ....................
+    ....................
+    ....................
+    ....................
+    ....................
+    ....................
+    ....................
+    ....................
+    ....................
+    ....................
+    ....................
+    ....................
+    ....................
+    ....................
+    ....................
+    ....................
+    ....................
+            """,
+    #         map="""
+    # #########################
+    # #.....#...........#.....#
+    # #...........#.....#.....#
+    # #.....#.....#.....#.....#
+    # #.....#.....#.....#.....#
+    # #.....#.....#...........#
+    # ###.###.#######.######.##
+    # #.....#.....#.....#.....#
+    # #.....#.....#...........#
+    # #.....#.....#.....#.....#
+    # #...........#.....#.....#
+    # #.....#...........#.....#
+    # #####.####.######.#####.#
+    # #.....#.....#.....#.....#
+    # #.....#.....#.....#.....#
+    # #...........#.....#.....#
+    # #.....#.................#
+    # #.....#.....#.....#.....#
+    # #.#####.#########.#####.#
+    # #...........#.....#.....#
+    # #.....#.....#...........#
+    # #.....#.....#.....#.....#
+    # #.....#...........#.....#
+    # #.....#.....#.....#.....#
+    # #########################
+    # """,
+            num_agents=64,
             observation_type="MAPF",
             on_target="nothing",
             collision_system="soft",
             max_episode_steps=100,
         )
-        with tqdm(total=cfg.num_samples) as pbar:
+        Path(f"{log_dir}/lock").touch(exist_ok=False)
+        with tqdm(total=cfg.num_samples, desc=f"gen #{cfg.seed}") as pbar:
             while num_success < cfg.num_samples:
                 num_instances += 1
                 seed = rng.integers(np.iinfo(np.int64).max)
@@ -234,7 +252,8 @@ def main(cfg):
                     save_trajectory(
                         all_observations,
                         all_actions,
-                        f"{log_dir}/data/{num_success}.h5",
+                        f"{log_dir}/data.h5",
+                        num_success,
                     )
                     num_success += 1
                 pbar.set_postfix(

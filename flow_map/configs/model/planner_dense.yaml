@@ -1,0 +1,18 @@
+name: planner_dense
+type: ddit
+hidden_size: 1024
+cond_dim: 128
+length: 1024
+n_blocks: 20
+n_heads: 16
+scale_by_sigma: True
+dropout: 0.1
+tie_word_embeddings: False
+vocab_lookup: True
+space_kernel: [1, 5, 5]
+time_kernel: [7, 1, 1]
+fixed_shape: [100, 23, 23]
+partial_attention: True
+n_agents: 96
+n_actions: 5
+checkpoint: True

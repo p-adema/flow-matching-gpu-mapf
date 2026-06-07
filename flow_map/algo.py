@@ -390,17 +390,17 @@ class FLM(FLMBase):
                 self.log("t-high", t.max().item(), prog_bar=True, logger=False)
 
             # workaraound because the default logger won't do its job...
-            # if "log_idx" in meta:
-            #     wandb.log(
-            #         {
-            #             "train/tile": tile_loss,
-            #             "train/agent": agent_loss,
-            #             "train/mask": mask_loss,
-            #             "train/loss": loss,
-            #         },
-            #         step=int(meta["log_idx"]),
-            #         commit=True,
-            #     )
+            if "log_idx" in meta and int(meta["log_idx"]) % 100 == 0:
+                wandb.log(
+                    {
+                        "train/tile": tile_loss,
+                        "train/agent": agent_loss,
+                        "train/mask": mask_loss,
+                        "train/loss": loss,
+                    },
+                    step=int(meta["log_idx"]),
+                    commit=True,
+                )
 
         if self.config.algo.learnable_loss_weighting is True:
             loss_weight = self.backbone.learnable_loss_weighting(tau_t)

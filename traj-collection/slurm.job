@@ -1,0 +1,22 @@
+#!/bin/bash
+
+#SBATCH --job-name=traj-col
+#SBATCH --partition=genoa
+#SBATCH --nodes=1
+#SBATCH --tasks=1
+#SBATCH --cpus-per-task=192
+#SBATCH --mem=336G
+#SBATCH --time=14:00:00
+#SBATCH --output=logs/%x_%j.out
+#SBATCH --error=logs/%x_%j.err
+#SBATCH --mail-type=ALL
+#SBATCH --mail-user=p.j.adema@uva.nl
+
+mkdir -p logs
+echo task $((SLURM_ARRAY_TASK_ID))
+
+for i in $(seq 1 48); do
+    echo starting $((i + SLURM_ARRAY_TASK_ID * 48))
+    taskset -c "$(((i- 1) * 4))-$((i * 4 - 1))" uv run robust_collect.py $((i + SLURM_ARRAY_TASK_ID * 48)) &
+done
+wait

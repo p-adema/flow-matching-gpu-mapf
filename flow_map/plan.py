@@ -1,8 +1,9 @@
 import dataloader
+import numpy as np
 import torch
+import tqdm
 import utils
 from algo import FLM
-import tqdm
 
 
 def plan(diffusion_model, config, logger, tokenizer):
@@ -17,17 +18,45 @@ def plan(diffusion_model, config, logger, tokenizer):
     )
     _, valid_ds = dataloader.get_dataloaders(config, tokenizer)
     success = 0
+    vocab_size = 2 + config.model.n_agents * config.model.n_actions
+    num_tokens = np.prod(config.model.fixed_shape).item()
     bar = tqdm.tqdm(valid_ds)
-    for total, batch in enumerate(bar, 1):
-        valid_mask = batch["meta"]["valid_mask"].cuda()
-        samples = generate(model, valid_mask, config.sampling.steps[0])
-        traj = extract_trajectories(samples, valid_mask)
-        success += traj is not None
-        bar.set_postfix(
-            success=success / total,
-            unique=0 if traj is None else traj.size(0),
-            failed=total - success,
-        )
+    makespans = []
+    count = []
+    try:
+        for total, batch in enumerate(bar, 1):
+            valid_mask = batch["meta"]["valid_mask"].cuda()
+            samples = generate(
+                model,
+                valid_mask,
+                config.sampling.steps[0],
+                config.sampling.num_sample_batches,
+                vocab_size,
+                num_tokens,
+            )
+            traj = extract_trajectories(
+                samples,
+                valid_mask,
+                timesteps=config.model.fixed_shape[0],
+                height_width=config.model.fixed_shape[1],
+                n_agents=config.model.n_agents,
+            )
+            if traj is not None:
+                done = (traj == traj[:, -1:]).all((2, 3)).flip(1).int().argmin(1).max()
+                makespans.append(config.model.fixed_shape[0] - done.item())
+            else:
+                makespans.append(np.nan)
+            success += traj is not None
+            count.append(0 if traj is None else traj.size(0))
+            bar.set_postfix(
+                success=success / total,
+                valid=count[-1],
+                failed=total - success,
+                makespan=makespans[-1],
+            )
+    finally:
+        print("MAKESPANS", makespans)
+        print("SOLUTION COUNT", count)
 
 
 @torch.autocast("cuda", torch.bfloat16)
@@ -54,7 +83,7 @@ def generate(
 def extract_trajectories(
     samples: torch.Tensor,
     valid_mask: torch.Tensor,
-    expansion_factor: int = 2,
+    expansion_factor: int = 64,
     timesteps: int = 16,
     height_width: int = 8,
     n_agents: int = 4,
@@ -80,9 +109,9 @@ def extract_trajectories(
     reverse_move = torch.tensor([0, 2, 1, 4, 3], device="cuda")
     perm = torch.stack([torch.randperm(n_agents) for _ in range(total_samples)], dim=1)
 
-    failed = torch.zeros(total_samples, dtype=torch.bool, device="cuda")
     batch_idx = torch.arange(total_samples, device="cuda")
     for i in perm.cuda():
+        i = i[batch_idx]
         y, x, a = torch.unravel_index(
             actor_window[batch_idx, 0, :, i].argmax(1),
             (height_width, height_width, 5),
@@ -90,15 +119,16 @@ def extract_trajectories(
 
         for _ in range(propagate_iters):
             arrive_prob = (
-                multi_window.sum(4)
+                multi_window[batch_idx]
+                .sum(4)
                 .mul(propagate_proportion)
                 .add(1 - propagate_proportion)
             )
-            multi_window[:, :-1, :, :, 0] *= arrive_prob[:, 1:]
-            multi_window[:, :-1, 1:, :, 1] *= arrive_prob[:, 1:, :-1]
-            multi_window[:, :-1, :-1, :, 2] *= arrive_prob[:, 1:, 1:]
-            multi_window[:, :-1, :, 1:, 3] *= arrive_prob[:, 1:, :, :-1]
-            multi_window[:, :-1, :, :-1, 4] *= arrive_prob[:, 1:, :, 1:]
+            multi_window[batch_idx, :-1, :, :, 0] *= arrive_prob[:, 1:]
+            multi_window[batch_idx, :-1, 1:, :, 1] *= arrive_prob[:, 1:, :-1]
+            multi_window[batch_idx, :-1, :-1, :, 2] *= arrive_prob[:, 1:, 1:]
+            multi_window[batch_idx, :-1, :, 1:, 3] *= arrive_prob[:, 1:, :, :-1]
+            multi_window[batch_idx, :-1, :, :-1, 4] *= arrive_prob[:, 1:, :, 1:]
             multi_window /= multi_window.sum((2, 3, 4), keepdim=True) + 1e-10
         for t in range(timesteps):
             multi_window[batch_idx, t, y, x, :, :] = 0
@@ -115,26 +145,29 @@ def extract_trajectories(
 
             a_prob = multi_window[batch_idx, t + 1, y, x, :, i]
             if t + 2 < timesteps:
-                arrive_prob = multi_window[:, t + 2].sum(-2)
-                a_prob[:, 0] *= arrive_prob[batch_idx, y, x, i]
-                a_prob[:, 1] *= arrive_prob[batch_idx, (y - 1).clamp_min(0), x, i]
+                arrive_prob = multi_window[batch_idx, t + 2].sum(-2)
+                partial_batch = torch.arange(arrive_prob.size(0), device="cuda")
+                a_prob[:, 0] *= arrive_prob[partial_batch, y, x, i]
+                a_prob[:, 1] *= arrive_prob[partial_batch, (y - 1).clamp_min(0), x, i]
                 a_prob[:, 2] *= arrive_prob[
-                    batch_idx,
+                    partial_batch,
                     (y + 1).clamp_max(height_width - 1),
                     x,
                     i,
                 ]
-                a_prob[:, 3] *= arrive_prob[batch_idx, y, (x - 1).clamp_min(0), i]
+                a_prob[:, 3] *= arrive_prob[partial_batch, y, (x - 1).clamp_min(0), i]
                 a_prob[:, 4] *= arrive_prob[
-                    batch_idx,
+                    partial_batch,
                     y,
                     (x + 1).clamp_max(height_width - 1),
                     i,
                 ]
-            failed |= a_prob.amax(1).eq(0)
-            if failed.all():
+            failed = a_prob.amax(1).eq(0)
+            batch_idx = batch_idx[~failed]
+            if not len(batch_idx):
                 return None
-            a = a_prob.argmax(1)
+            x, y, i = x[~failed], y[~failed], i[~failed]
+            a = a_prob.argmax(1)[~failed]
 
     actor_window[..., n_active_agents:] = 0
     trajectory[..., 2:] = actor_window.view(
@@ -151,10 +184,11 @@ def extract_trajectories(
         .any(-1, keepdim=True)
         .logical_not()
     )
-    dedup_trajectories = []
-    for zz_cand in trajectory[~failed].argmax(-1).to(torch.uint16):
-        if all(not torch.allclose(zz_cand, zz_alt) for zz_alt in dedup_trajectories):
-            dedup_trajectories.append(zz_cand)
-
-    dedup_trajectories = torch.stack(dedup_trajectories).cpu()
-    return dedup_trajectories
+    # dedup_trajectories = []
+    # for zz_cand in trajectory[batch_idx].argmax(-1).to(torch.uint16):
+    #     if all(not torch.allclose(zz_cand, zz_alt) for zz_alt in dedup_trajectories):
+    #         dedup_trajectories.append(zz_cand)
+    #
+    # dedup_trajectories = torch.stack(dedup_trajectories).cpu()
+    dedup_trajectories = trajectory[batch_idx].argmax(-1).to(torch.uint16)
+    return dedup_trajectories.view(-1, timesteps, height_width, height_width)

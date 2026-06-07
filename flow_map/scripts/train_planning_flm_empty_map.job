@@ -1,0 +1,39 @@
+#!/bin/bash
+
+#SBATCH --job-name=map-empty
+#SBATCH --partition=gpu_h100
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --gpus=1
+#SBATCH --cpus-per-task=16
+#SBATCH --mem=180G
+#SBATCH --time=100:00:00
+#SBATCH --output=logs/%x_%j.out
+#SBATCH --error=logs/%x_%j.err
+#SBATCH --mail-type=ALL
+#SBATCH --mail-user=p.j.adema@uva.nl
+
+DATA_PATH="/scratch-shared/padema/empty-map.h5"
+
+DIT_USE_COMPILE=TRUE /home/padema/plan-proj/.venv/bin/python \
+  -u -m main \
+  loader.global_batch_size=44 \
+  loader.batch_size=44 \
+  loader.eval_batch_size=44 \
+  data=planning_empty_map \
+  data.path=$DATA_PATH \
+  wandb.project=planning \
+  wandb.name=planning_empty_map \
+  model=planner_empty_map \
+  algo=flm_planner \
+  model.length=1024 \
+  sampling.num_sample_batches=1 \
+  sampling.solver=euler \
+  sampling.steps=[1024] \
+  trainer.max_steps=150000 \
+  trainer.precision=bf16-mixed \
+  optim.lr=3e-4 \
+  algo.double_temb=False \
+  trainer.val_check_interval=10 \
+  callbacks.checkpoint_every_n_steps.every_n_train_steps=5000 \
+  loader.num_workers=15

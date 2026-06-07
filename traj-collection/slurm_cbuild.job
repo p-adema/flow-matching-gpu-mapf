@@ -1,0 +1,22 @@
+#!/bin/bash
+
+#SBATCH --job-name=alt_gather
+#SBATCH --partition=cbuild
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=32
+#SBATCH --mem=224G
+#SBATCH --time=16:00:00
+#SBATCH --output=logs/%x_%j.out
+#SBATCH --error=logs/%x_%j.err
+#SBATCH --mail-type=ALL
+#SBATCH --mail-user=p.j.adema@uva.nl
+
+mkdir -p logs
+echo task $((SLURM_ARRAY_TASK_ID))
+
+for i in $(seq 1 6); do
+    echo starting $((i + SLURM_ARRAY_TASK_ID * 48))
+    uv run robust_collect.py $((i + SLURM_ARRAY_TASK_ID * 48)) &
+done
+wait

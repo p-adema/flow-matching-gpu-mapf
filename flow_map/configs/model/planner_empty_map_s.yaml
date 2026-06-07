@@ -1,0 +1,19 @@
+name: planner_empty
+type: ddit
+hidden_size: 512
+cond_dim: 128
+length: 1024
+n_blocks: 6
+n_heads: 8
+scale_by_sigma: True
+dropout: 0.1
+tie_word_embeddings: False
+vocab_lookup: True
+space_kernel: [1, 5, 5]
+time_kernel: [7, 1, 1]
+fixed_shape: [40, 20, 20]
+partial_attention: True
+n_agents: 64
+n_actions: 5
+cond_mask_first: True
+checkpoint: True

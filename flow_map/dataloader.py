@@ -709,40 +709,50 @@ def _group_texts(examples, block_size, bos, eos):
 class PlanningDataset(torch.utils.data.Dataset):
     def __init__(self, config, name: str):
         valid = name.endswith("valid")
-        overview_path = Path(
-            config.data.valid_path if valid else config.data.train_path
-        )
-        if name.startswith("planning32"):
-            self.shape = (80, 32, 32)
-            self.n_agents = 32
-            self.crop = (slice(None), slice(None))
-        elif name.startswith("planning8"):
-            self.shape = (16, 8, 8)
-            self.n_agents = 4
-            self.crop = (slice(5, 13), slice(5, 13))
+        self.shape = tuple(config.data.shape)
+        self.n_agents = config.data.n_agents
+        if "crop" in config.data:
+            self.crop = (slice(config.data.crop[0], config.data.crop[1]),) * 2
         else:
-            raise ValueError(f"Unknown dataset {name=}")
-        assert overview_path.exists(), f"No file at {overview_path=}"
-        self.overview: list[Path] = []
-        with overview_path.open() as overview:
-            for line in overview:
-                self.overview.append(Path(line.strip()))
+            self.crop = (slice(None),) * 2
+
+        self.concat = config.data.get("concat", False)
+        if self.concat:
+            self.file = h5py.File(config.data.path)["test" if valid else "train"]
+        else:
+            overview_path = Path(
+                config.data.valid_path if valid else config.data.train_path
+            )
+            assert overview_path.exists(), f"No file at {overview_path=}"
+            with overview_path.open() as overview:
+                self.overview: list[str] = overview.readlines()
 
     def __len__(self):
-        return len(self.overview)
+        return len(self.file if self.concat else self.overview)
 
     def __getitem__(self, index):
         trajs = torch.ones(self.shape, dtype=torch.long)
         acts = torch.full(self.shape, 5, dtype=torch.long)
-        path = self.overview[index]
-        with h5py.File(path) as file:
-            ft, fy, fx = file["traj"].shape
-            assert ft <= self.shape[0], f"Too long? {file['traj'].shape=} for {path=}"
-            trajs[:ft, :fy, :fx] = torch.from_numpy(file["traj"][:, *self.crop])
-            trajs[ft:, :fy, :fx] = torch.from_numpy(file["goal"][self.crop])
-            acts[:ft, :fy, :fx] = torch.from_numpy(file["act"][:, *self.crop])
-            standing_still = np.where(file["goal"][self.crop] > 1, 0, 5)
-            acts[ft:, :fy, :fx] = torch.from_numpy(standing_still)
+
+        if self.concat:
+            item = self.file[str(index)]
+            traj = item["traj"][:, *self.crop]
+            act = item["act"][:, *self.crop]
+            goal = item["goal"][self.crop]
+        else:
+            path = Path(self.overview[index].strip())
+            with h5py.File(path) as file:
+                traj = file["traj"][:, *self.crop]
+                act = file["act"][:, *self.crop]
+                goal = file["goal"][self.crop]
+
+        ft, fy, fx = traj.shape
+        assert ft <= self.shape[0], f"Too long? {index=}"
+        trajs[:ft, :fy, :fx] = torch.from_numpy(traj)
+        trajs[ft:, :fy, :fx] = torch.from_numpy(goal)
+        acts[:ft, :fy, :fx] = torch.from_numpy(act)
+        standing_still = np.where(goal > 1, 0, 5)
+        acts[ft:, :fy, :fx] = torch.from_numpy(standing_still)
 
         input_ids = torch.where(acts == 5, trajs, trajs + self.n_agents * acts)
         valid_mask = torch.zeros((*self.shape, 2 + self.n_agents * 5), dtype=torch.bool)
@@ -816,12 +826,7 @@ def get_dataset(
     revision: Optional[str] = None,
     config=None,
 ):
-    if dataset_name in (
-        "planning32-train",
-        "planning32-valid",
-        "planning8-fixed-train",
-        "planning8-fixed-valid",
-    ):
+    if dataset_name in ("planning-train", "planning-valid"):
         return PlanningDataset(config, dataset_name)
 
     eos_tag = ""

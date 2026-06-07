@@ -1,0 +1,16 @@
+[project]
+name = "traj-collection"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "h5py>=3.16.0",
+    "lagat",
+]
+
+[tool.uv.workspace]
+members = [
+    "distill-lagat",
+]
+
+[tool.uv.sources]
+lagat = { workspace = true }

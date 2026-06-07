@@ -1,0 +1,10 @@
+train: planning-dense-train
+valid: planning-dense-valid
+train_path: /home/peter/uva/plan-proj/outputs/splits/dense_train.csv
+valid_path: /home/peter/uva/plan-proj/outputs/splits/dense_val.csv
+tokenizer_name_or_path: none
+cache_dir: NO_CACHE
+wrap: True
+streaming: False
+insert_train_eos: False
+insert_valid_eos: False

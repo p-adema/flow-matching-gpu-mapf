@@ -1,8 +1,16 @@
+from pathlib import Path
+from torch import Tensor
+from torch.nn.attention.flex_attention import (
+    BlockMask,
+    flex_attention,
+    FlexKernelOptions,
+)
 import math
 import typing
 
 import einops
 import flash_attn
+
 import flash_attn.layers.rotary
 import huggingface_hub
 import omegaconf
@@ -12,14 +20,31 @@ import torch.nn.functional as F
 import os
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils.checkpoint import checkpoint
+from importlib.util import find_spec
 
-
+HAS_FLASH_4 = find_spec("flash_attn.cute") is not None
 env_val = os.getenv("DIT_USE_COMPILE", "0").lower()
 USE_COMPILE = env_val in ["1", "true", "yes", "on"]
-print(f"DIT: USE_COMPILE={USE_COMPILE}")
+print(f"DIT: {USE_COMPILE=} {HAS_FLASH_4=}")
 
 if USE_COMPILE:
     torch_compile_deco = torch.compile(
+        model=None,
+        mode=None,
+        dynamic=False,
+        # options={"max_autotune": True, "triton.cudagraphs": False},
+        options={
+            "epilogue_fusion": True,
+            "max_autotune": True,
+            "shape_padding": False,
+            "triton.cudagraphs": False,
+            "coordinate_descent_tuning": True,
+        },
+    )
+    jit_deco = lambda x: x
+else:
+    torch_compile_deco = lambda x: x
+    jit_deco = torch.compile(
         model=None,
         mode=None,
         dynamic=False,
@@ -32,10 +57,6 @@ if USE_COMPILE:
             "coordinate_descent_tuning": True,
         },
     )
-    jit_deco = lambda x: x
-else:
-    torch_compile_deco = lambda x: x
-    jit_deco = lambda x: x
     # jit_deco = torch.jit.script
 
 # Flags required to enable jit fusion kernels
@@ -135,21 +156,21 @@ def rotate_half(x):
     return torch.cat((-x2, x1), dim=-1)
 
 
-def split_and_apply_rotary_pos_emb(
-    qkv,
-    rotary_cos_sin,
-):
-    with torch.amp.autocast(device_type=qkv.device.type, enabled=False):
-        cos, sin = rotary_cos_sin
-        cos = cos.to(qkv.dtype)
-        sin = sin.to(qkv.dtype)
-        cos = cos[0, :, 0, 0, : cos.shape[-1] // 2]
-        sin = sin[0, :, 0, 0, : sin.shape[-1] // 2]
-        q, k, v = qkv.chunk(3, dim=2)
-        q = flash_attn.layers.rotary.apply_rotary_emb_torch(q.squeeze(dim=2), cos, sin)
-        k = flash_attn.layers.rotary.apply_rotary_emb_torch(k.squeeze(dim=2), cos, sin)
-        v = v.squeeze(dim=2)
-    return q, k, v
+# def split_and_apply_rotary_pos_emb(
+#     qkv,
+#     rotary_cos_sin,
+# ):
+#     with torch.amp.autocast(device_type=qkv.device.type, enabled=False):
+#         cos, sin = rotary_cos_sin
+#         cos = cos.to(qkv.dtype)
+#         sin = sin.to(qkv.dtype)
+#         cos = cos[0, :, 0, 0, : cos.shape[-1] // 2]
+#         sin = sin[0, :, 0, 0, : sin.shape[-1] // 2]
+#         q, k, v = qkv.chunk(3, dim=2)
+#         q = flash_attn.layers.rotary.apply_rotary_emb_torch(q.squeeze(dim=2), cos, sin)
+#         k = flash_attn.layers.rotary.apply_rotary_emb_torch(k.squeeze(dim=2), cos, sin)
+#         v = v.squeeze(dim=2)
+#     return q, k, v
 
 
 def apply_rotary_pos_emb(qkv, cos, sin, use_flash=True):
@@ -231,7 +252,7 @@ class LayerNorm(nn.Module):
     def forward(self, x):
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
             x = F.layer_norm(x.float(), [self.dim])
-        return x * self.weight[None, None, :]
+        return x * self.weight
 
 
 def residual_linear(x, W, x_skip, residual_scale):
@@ -284,6 +305,7 @@ class TimestepEmbedder(nn.Module):
             )
         return embedding
 
+    @jit_deco
     def forward(self, t):
         t_freq = self.timestep_embedding(t, self.frequency_embedding_size)
         t_emb = self.mlp(t_freq)
@@ -338,6 +360,7 @@ class TimestepEmbedderSquaredReLU(nn.Module):
             )
         return embedding
 
+    @jit_deco
     def forward(self, t):
         t_freq = self.timestep_embedding(t, self.frequency_embedding_size)
         t_emb = self.mlp(t_freq)
@@ -368,7 +391,16 @@ class LabelEmbedder(nn.Module):
 
 
 class DDiTBlock(nn.Module):
-    def __init__(self, dim, n_heads, adaLN, cond_dim=None, mlp_ratio=4, dropout=0.1):
+    def __init__(
+        self,
+        dim,
+        n_heads,
+        adaLN,
+        cond_dim=None,
+        mlp_ratio=4,
+        dropout=0.1,
+        partial_attention_mask: BlockMask | None = None,
+    ):
         super().__init__()
         self.n_heads = n_heads
         self.adaLN = adaLN
@@ -386,6 +418,28 @@ class DDiTBlock(nn.Module):
         )
         self.dropout2 = nn.Dropout(dropout)
         self.dropout = dropout
+        self.partial_attention_mask = partial_attention_mask
+        if self.partial_attention_mask is not None:
+            comp_att = torch.compile(flex_attention, dynamic=False)
+
+            # noinspection PyArgumentList
+            @torch.compiler.disable(reason="it crashes...")
+            def flex(q, k, v):
+                return comp_att(
+                    q,
+                    k,
+                    v,
+                    block_mask=self.partial_attention_mask,
+                    # kernel_options=FlexKernelOptions(
+                    #     BACKEND="FLASH" if HAS_FLASH_4 else "AUTO",
+                        # BLOCK_M=256,
+                        # BLOCK_N=256,
+                    # ),
+                )
+
+            self.flex_attn = flex
+        else:
+            self.flex_attn = None
 
         if self.adaLN:
             self.adaLN_modulation = nn.Linear(cond_dim, 6 * dim)
@@ -393,10 +447,11 @@ class DDiTBlock(nn.Module):
             self.adaLN_modulation.bias.data.zero_()
 
     def _get_bias_dropout_scale(self):
-        if self.training:
-            return bias_dropout_add_scale_fused_train
-        else:
-            return bias_dropout_add_scale_fused_inference
+        return (
+            bias_dropout_add_scale_fused_train
+            if self.training
+            else bias_dropout_add_scale_fused_inference
+        )
 
     def custom_sdpa(self, q, k, v, softcap=-1.0):
         B, H, S, D = q.shape
@@ -417,7 +472,6 @@ class DDiTBlock(nn.Module):
         exclude_last_token=False,
         use_jvp_attn=False,
     ):
-        bias_dropout_scale_fn = self._get_bias_dropout_scale()
 
         x_skip = x
         x = self.norm1(x)
@@ -446,6 +500,15 @@ class DDiTBlock(nn.Module):
 
             x = self.custom_sdpa(q, k, v, softcap=self.softcap)
             x = x.transpose(1, 2)
+        elif self.partial_attention_mask is not None:
+            assert self.flex_attn is not None
+            q, k, v = qkv.unbind(dim=2)
+            q = q.transpose(1, 2)
+            k = k.transpose(1, 2)
+            v = v.transpose(1, 2)
+
+            x = self.flex_attn(q, k, v)
+            x = x.transpose(1, 2)  # ty:ignore[unresolved-attribute]
         else:
             x = flash_attn.flash_attn_qkvpacked_func(
                 qkv,
@@ -459,6 +522,14 @@ class DDiTBlock(nn.Module):
             "b s h d -> b s (h d)",
         )
 
+        x = self._epi(gate_mlp, gate_msa, scale_mlp, shift_mlp, x, x_skip)
+        return x
+
+    # @jit_deco
+    def _epi(
+        self, gate_mlp, gate_msa, scale_mlp, shift_mlp, x: Tensor, x_skip
+    ) -> Tensor:
+        bias_dropout_scale_fn = self._get_bias_dropout_scale()
         if self.adaLN:
             x = bias_dropout_scale_fn(
                 self.attn_out(x), None, gate_msa, x_skip, self.dropout
@@ -508,6 +579,7 @@ class DDiTFinalLayer(nn.Module):
             self.adaLN_modulation.weight.data.zero_()
             self.adaLN_modulation.bias.data.zero_()
 
+    @jit_deco
     def forward(self, x, c):
         x = self.norm_final(x)
         if self.adaLN:
@@ -710,11 +782,18 @@ class DDiTConv3DBlock(nn.Module):
         time_kernel: tuple[int, int, int] = (9, 3, 3),
         n_agents: int = 32,
         n_actions: int = 5,
+        partial_attention_mask: BlockMask | None = None,
+        cond_mask: bool = True,
     ):
         assert dim % n_heads == 0
         super().__init__()
-        self.attention = DDiTBlock(dim, n_heads, adaLN, cond_dim, mlp_ratio, dropout)
-        self.mask_embed = nn.Linear(2 + n_actions * n_agents, dim)
+        self.attention = DDiTBlock(
+            dim, n_heads, adaLN, cond_dim, mlp_ratio, dropout, partial_attention_mask
+        )
+        if cond_mask:
+            self.mask_embed = nn.Linear(2 + n_actions * n_agents, dim)
+        else:
+            self.mask_embed = None
         self.conv = nn.Sequential(
             LayerNorm(dim),
             _Seq2Conv(fixed_shape),
@@ -723,6 +802,7 @@ class DDiTConv3DBlock(nn.Module):
             _Conv2Seq(fixed_shape),
             nn.Linear(dim, dim),
             LayerNorm(dim),
+            nn.Dropout(dropout),
             _Seq2Conv(fixed_shape),
             nn.GELU(approximate="tanh"),
             nn.Conv3d(dim, dim, time_kernel, padding="same", groups=n_heads),
@@ -736,7 +816,8 @@ class DDiTConv3DBlock(nn.Module):
         c: torch.Tensor,
         valid_mask: torch.Tensor,
     ):
-        x = x + self.mask_embed(valid_mask)
+        if self.mask_embed is not None:
+            x = x + self.mask_embed(valid_mask)
         x = self.attention(x, rotary_cos_sin, c, None, False, False)
         x = x + self.conv(x)
         return x
@@ -760,9 +841,8 @@ class DITPlanner(nn.Module, huggingface_hub.PyTorchModelHubMixin):
             self.sigma_map_prime = TimestepEmbedder(cond_dim)
         else:
             self.sigma_map_prime = None
-        ex_x = torch.empty(
-            (1, fixed_shape[0] * fixed_shape[1] * fixed_shape[2], self.vocab_dim)
-        )
+        n_tokens = fixed_shape[0] * fixed_shape[1] * fixed_shape[2]
+        ex_x = torch.empty((1, n_tokens, self.vocab_dim))
         rot_cos, rot_sin = RotaryFixed3D(dim // config.model.n_heads, fixed_shape)(ex_x)
         self.register_buffer("rot_cos", rot_cos)
         self.register_buffer("rot_sin", rot_sin)
@@ -771,14 +851,16 @@ class DITPlanner(nn.Module, huggingface_hub.PyTorchModelHubMixin):
             dim=-1,
         )
         pos_emb = pos_emb[0, :, 0, 0, :]
-        assert pos_emb.shape == (
-            fixed_shape[0] * fixed_shape[1] * fixed_shape[2],
-            dim,
-        ), f"{pos_emb.shape=}"
+        assert pos_emb.shape == (n_tokens, dim), f"{pos_emb.shape=}"
         self.register_buffer("pos_emb", pos_emb)
 
         if getattr(config.algo, "learnable_loss_weighting", False):
             self.learnable_loss_weighting = LearnableLossWeighting(cond_dim=cond_dim)
+
+        if config.model.get("partial_attention", False):
+            partial_attention_mask = self._make_mask(config.model.n_heads, fixed_shape)
+        else:
+            partial_attention_mask = None
 
         blocks = [
             DDiTConv3DBlock(
@@ -792,8 +874,11 @@ class DITPlanner(nn.Module, huggingface_hub.PyTorchModelHubMixin):
                 time_kernel=config.model.time_kernel,
                 n_actions=config.model.n_actions,
                 n_agents=config.model.n_agents,
+                partial_attention_mask=partial_attention_mask,
+                # We add the mask in the first block, or in all blocks if c_m_f not set.
+                cond_mask=(i == 0) or (not config.model.get("cond_mask_first", False)),
             )
-            for _ in range(config.model.n_blocks)
+            for i in range(config.model.n_blocks)
         ]
         self.blocks = nn.ModuleList(blocks)
 
@@ -807,6 +892,127 @@ class DITPlanner(nn.Module, huggingface_hub.PyTorchModelHubMixin):
         self.sigma = 1e-5
         self.scale_by_sigma = config.model.scale_by_sigma
         self.checkpoint = config.model.get("checkpoint", False)
+
+    @staticmethod
+    def _make_mask(
+        n_heads: int, fixed_shape: tuple[int, int, int], block_size=128
+    ) -> BlockMask:
+        n_tokens = fixed_shape[0] * fixed_shape[1] * fixed_shape[2]
+        n_blocks = math.ceil(n_tokens / block_size)
+        prob_size = fixed_shape[1] * fixed_shape[2]
+
+        pivot = n_heads // 2
+
+        def mask_mod(_, h, q_idx, kv_idx) -> torch.Tensor:
+            h = torch.asarray(h)
+            q_idx, kv_idx = torch.asarray(q_idx), torch.asarray(kv_idx)
+            query_timestep = q_idx // prob_size
+            key_timestep = kv_idx // prob_size
+
+            # These tokens will never be provided as input, but setting this
+            # to true allows for more 'full blocks'
+            invalid_q = query_timestep >= fixed_shape[0]
+            invalid_k = key_timestep >= fixed_shape[0]
+            self_attn = query_timestep == key_timestep
+            target_k_t = torch.where(
+                h == pivot, fixed_shape[0] - 1, query_timestep + (h - pivot)
+            )
+            target_attn = key_timestep == target_k_t
+            return invalid_q | invalid_k | self_attn | target_attn
+
+        mask_cache = (
+            Path.home()
+            / ".cache"
+            / "plan-mask"
+            / f"{n_heads}-{fixed_shape}-{block_size}"
+        ).resolve()
+        if mask_cache.exists():
+            (kv_num_blocks, kv_indices, full_kv_num_blocks, full_kv_indices) = (
+                torch.load(mask_cache)
+            )
+            print(f"Loaded mask from {mask_cache}")
+        else:
+            mask_cache.parent.mkdir(exist_ok=True, parents=True)
+            print(f"No cached mask found at {mask_cache}")
+            # It's not very efficient, but it only runs once, so...
+            kv_num_blocks = torch.zeros(n_heads, n_blocks, dtype=torch.int32)
+            kv_indices = torch.zeros(n_heads, n_blocks, n_blocks, dtype=torch.int32)
+            full_kv_num_blocks = torch.zeros_like(kv_num_blocks)
+            full_kv_indices = torch.zeros_like(kv_indices)
+
+            block_ts = [
+                list(
+                    {
+                        i // prob_size
+                        for i in range(ib * block_size, ib * block_size + 127)
+                    }.difference({fixed_shape[0]})
+                )
+                for ib in range(n_blocks)
+            ]
+            for head in range(n_heads):
+                for i_q in range(n_blocks):
+                    q_ts_kv_full = []
+                    q_ts_kv_part = []
+                    for q_t in block_ts[i_q]:
+                        q_t_kv_full, q_t_kv_part = set(), set()
+                        for i_kv in range(n_blocks):
+                            kv_ts = torch.asarray(block_ts[i_kv])
+                            valid = mask_mod(
+                                0, head, q_t * prob_size, kv_ts * prob_size
+                            )
+                            if valid.all():
+                                q_t_kv_full.add(i_kv)
+                            if valid.any():
+                                q_t_kv_part.add(i_kv)
+                        q_ts_kv_full.append(q_t_kv_full)
+                        q_ts_kv_part.append(q_t_kv_part)
+
+                    full = set.intersection(*q_ts_kv_full)
+                    part = set.union(*q_ts_kv_part).difference(full)
+
+                    i_q_kv_full = torch.asarray(sorted(full))
+                    i_q_kv_part = torch.asarray(sorted(part))
+
+                    kv_num_blocks[head, i_q] = len(i_q_kv_part)
+                    kv_indices[head, i_q, : len(i_q_kv_part)] = i_q_kv_part
+                    full_kv_num_blocks[head, i_q] = len(i_q_kv_full)
+                    full_kv_indices[head, i_q, : len(i_q_kv_full)] = i_q_kv_full
+
+            torch.save(
+                (kv_num_blocks, kv_indices, full_kv_num_blocks, full_kv_indices),
+                mask_cache,
+            )
+            print(f"Saved mask to {mask_cache}")
+
+        # Now without bounds check
+        def mask_mod(_, h, q_idx, kv_idx) -> torch.Tensor:
+            h = torch.asarray(h)
+            q_idx, kv_idx = torch.asarray(q_idx), torch.asarray(kv_idx)
+            query_timestep = q_idx // prob_size
+            key_timestep = kv_idx // prob_size
+
+            self_attn = query_timestep == key_timestep
+            target_k_t = torch.where(
+                h == pivot, fixed_shape[0] - 1, query_timestep + (h - pivot)
+            )
+            target_attn = key_timestep == target_k_t
+            return self_attn | target_attn
+
+        partial_attention_mask = BlockMask.from_kv_blocks(
+            kv_num_blocks.unsqueeze(0),
+            kv_indices.unsqueeze(0),
+            full_kv_num_blocks.unsqueeze(0),
+            full_kv_indices.unsqueeze(0),
+            block_size,
+            mask_mod,
+            (n_tokens, n_tokens),
+        )
+        assert partial_attention_mask.kv_indices.lt(n_blocks).all()
+        assert partial_attention_mask.full_kv_indices.lt(n_blocks).all()  # ty:ignore[unresolved-attribute]
+        assert partial_attention_mask.q_indices.lt(n_blocks).all()  # ty:ignore[unresolved-attribute]
+        assert partial_attention_mask.full_q_indices.lt(n_blocks).all()  # ty:ignore[unresolved-attribute]
+
+        return partial_attention_mask.to("cuda")
 
     @torch_compile_deco
     def forward(

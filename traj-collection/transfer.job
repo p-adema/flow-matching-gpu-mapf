@@ -1,0 +1,16 @@
+#!/bin/bash
+
+#SBATCH --job-name=transfer
+#SBATCH --partition=rome
+#SBATCH --nodes=1
+#SBATCH --tasks=1
+#SBATCH --cpus-per-task=16
+#SBATCH --mem=28G
+#SBATCH --time=1:00:00
+#SBATCH --output=logs/%x_%j.out
+#SBATCH --error=logs/%x_%j.err
+#SBATCH --mail-type=ALL
+#SBATCH --mail-user=p.j.adema@uva.nl
+
+# rsync -zar /scratch-shared/padema/empty-room/ p-server:/home/peter/uva/plan-proj/snellius-empty-room/
+scp p-server:/home/peter/uva/plan-proj/data/empty-room.h5 /scratch-shared/padema/empty-room.h5

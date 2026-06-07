@@ -1,0 +1,13 @@
+train: planning-train
+valid: planning-valid
+concat: True
+path: /home/peter/uva/plan-proj/data/empty-map.h5
+tokenizer_name_or_path: none
+cache_dir: NO_CACHE
+wrap: True
+streaming: False
+insert_train_eos: False
+insert_valid_eos: False
+
+shape: [40, 20, 20]
+n_agents: 64
