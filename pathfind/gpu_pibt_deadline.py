@@ -1,0 +1,462 @@
+import time
+from typing import NamedTuple
+
+import cuda.bindings.driver as cuda  # ty:ignore[unresolved-import]
+import cutlass
+import torch
+from cutlass import cute
+
+
+class RNG(NamedTuple):
+    seed: cutlass.Uint64 = cutlass.Uint64(42)
+    splitmix_0: cutlass.Uint64 = cutlass.Uint64(0x9E3779B97F4A7C15)
+    splitmix_1: cutlass.Uint64 = cutlass.Uint64(0xBF58476D1CE4E5B9)
+    splitmix_2: cutlass.Uint64 = cutlass.Uint64(0x94D049BB133111EB)
+    perf_counter: cute.Tensor | None = None
+
+    def init_state(self) -> cute.Tensor:
+        z = self.seed + cutlass.Uint64(cute.arch.thread_idx()[0])
+        z = z + cutlass.Uint64(cute.arch.block_idx()[0] * cute.arch.block_dim()[0])
+        z = z + self.splitmix_0
+        z = (z ^ (z >> 30)) * self.splitmix_1
+        z = (z ^ (z >> 27)) * self.splitmix_2
+        z = z ^ (z >> 31)
+        state = cute.make_rmem_tensor(3, cute.Uint64)
+        state[0] = state[1] = z
+        state[2] = 0
+        return state
+
+    @cute.jit
+    def random_priority(self, state: cute.Tensor) -> cutlass.Uint32:
+        if state[2] == 0:
+
+            def rotl(x: cutlass.Uint64, k: int) -> cutlass.Uint64:
+                return (x << k) | (x >> (64 - k))  # ty:ignore[unsupported-operator]
+
+            s0, s1 = state[0], state[1]
+            state[2] = rotl(s0 + s1, 17) + s0  # ty:ignore[unsupported-operator]
+            s1 ^= s0  # ty:ignore[unsupported-operator]
+            state[0] = rotl(s0, 49) ^ s1 ^ (s1 << 21)  # ty:ignore[unsupported-operator, invalid-argument-type]
+            state[1] = rotl(s1, 28)
+
+        # 0x7FF is reserved for trailing max makespan (must move) priority
+        eps = min(state[2] & 0x7FF, 0x7FE)  # ty:ignore[unsupported-operator]
+
+        state[2] >>= 16  # ty:ignore[unsupported-operator]
+
+        # 11 bits for random prio, 10 bits for agent nr, 11 bits for inheritance
+        return cutlass.Uint32(
+            (eps << 21) | (cute.arch.thread_idx()[0] << 11) | 16 | 0x400
+        )
+
+
+class Flags(NamedTuple):
+    # [Outer running, Inner running, Plan failure, Deadline, Output side]
+    inner: cute.Tensor
+
+    @classmethod
+    def new_in(cls, alloc: cutlass.utils.SmemAllocator):
+        flags = alloc.allocate_tensor(cutlass.Int32, cute.make_layout(5))
+        flags[3] = 0
+        flags[4] = 0
+        return cls(flags)
+
+    def reset_not_at_goal(self):
+        self.inner[0] = cutlass.Int32(0)
+
+    def mark_not_at_goal(self):
+        self.inner[0] = cutlass.Int32(1)
+
+    def check_any_not_at_goal(self):
+        return self.inner[0] == 1
+
+    def reset_action_changed(self):
+        self.inner[1] = cutlass.Int32(0)
+
+    def mark_action_changed(self):
+        self.inner[1] = cutlass.Int32(1)
+
+    def check_any_changed_action(self):
+        return self.inner[1] == 1
+
+    def reset_makespan_failed(self):
+        self.inner[2] = cutlass.Int32(0)
+
+    def mark_makespan_failed(self):
+        self.inner[2] = cutlass.Int32(1)
+
+    def check_any_makespan_failed(self):
+        return self.inner[2] == 1
+
+    def set_deadline_elapsed(self):
+        self.inner[3] = cutlass.Int32(1)
+
+    def check_any_deadline_elapsed(self):
+        return self.inner[3] == 1
+
+    def get_output_side(self):
+        return self.inner[4]
+
+    def set_output_side(self, side: cutlass.Int32 | int):
+        self.inner[4] = cutlass.Int32(side)
+
+
+class Deadline(NamedTuple):
+    deadline_time_nanoseconds: cutlass.Int64
+
+    @staticmethod
+    def get_time() -> cutlass.Int64:
+        t = cutlass.Int64(cute.arch.nvvm.read_ptx_sreg_globaltimer(cute.arch.T.i64()))
+        return t
+
+    @classmethod
+    def set(cls, max_duration_microseconds: cutlass.Int64):
+        deadline_time_nanoseconds = cls.get_time() + 1000 * max_duration_microseconds
+        return cls(deadline_time_nanoseconds)
+
+    def is_elapsed(self):
+        return self.get_time() > self.deadline_time_nanoseconds
+
+
+class PIBTKernel:
+    @cute.jit
+    def __call__(
+        self,
+        start: cute.Tensor,  # [A, 2]
+        goal: cute.Tensor,  # [A, 2]
+        pref: cute.Tensor,  # [T, H, W, A, 5]
+        actions: cute.Tensor,  # [N, 2, T, A]
+        makespan: cute.Tensor,  # [N, 2]
+        max_makespan: cutlass.Int32,  # == T, just dynamic to prevent unrolling
+        max_duration_microseconds: cutlass.Int64,
+        rng: RNG,
+        stream: cuda.CUstream,
+    ):
+        print(f"{start=}")
+        print(f"{goal=}")
+        print(f"{pref=}")
+        print(f"{actions=}")
+        print(f"{makespan=}")
+        N = cute.size(actions, mode=[0])
+        A = cute.size(pref, mode=[3])
+
+        self._kernel(
+            start,
+            goal,
+            pref,
+            actions,
+            makespan,
+            max_makespan,
+            max_duration_microseconds,
+            rng,
+        ).launch(
+            grid=(N, 1, 1),  # persistent kernels
+            block=(A, 1, 1),  # number of threads
+            stream=stream,
+        )
+
+    @cute.kernel
+    def _kernel(
+        self,
+        g_start: cute.Tensor,  # [A, 2]
+        g_goal: cute.Tensor,  # [A, 2]
+        g_pref: cute.Tensor,  # [T, H, W, A, 5]
+        g_actions: cute.Tensor,  # [N, 2, T, A]
+        g_makespan: cute.Tensor,  # [N, 2]
+        max_makespan: cutlass.Int32,
+        max_duration_microseconds: cutlass.Int64,
+        rng: RNG,
+    ):
+        deadline = Deadline.set(max_duration_microseconds)
+
+        H = cute.size(g_pref, mode=[1])
+        W = cute.size(g_pref, mode=[2])
+
+        alloc = cutlass.utils.SmemAllocator()
+        s_grid = alloc.allocate_tensor(cutlass.Uint32, cute.make_layout((H, W)))
+
+        grid_nr = cute.arch.block_idx()[0]
+        agent = cute.arch.thread_idx()[0]
+        r_start = cute.make_rmem_tensor(2, cutlass.Int16)
+        r_goal = cute.make_rmem_tensor(2, cutlass.Int16)
+        cute.autovec_copy(src=g_start[agent, None], dst=r_start)
+        cute.autovec_copy(src=g_goal[agent, None], dst=r_goal)
+        r_goal = (cutlass.Int32(r_goal[0]) << 16) | (cutlass.Int32(r_goal[1]))
+        rng_state = rng.init_state()
+        flags = Flags.new_in(alloc)
+
+        iteration = 0
+        cute.arch.sync_threads()
+        while not flags.check_any_deadline_elapsed():
+            timestep = 0
+            if agent == 0:
+                flags.mark_not_at_goal()
+                flags.reset_makespan_failed()
+
+            cute.arch.sync_threads()
+            r_pos = (cutlass.Int32(r_start[0]), cutlass.Int32(r_start[1]))
+
+            while (
+                timestep < max_makespan
+                and flags.check_any_not_at_goal()
+                and not flags.check_any_makespan_failed()
+            ):
+                flat_grid = cute.group_modes(s_grid, begin=0, end=2)
+                for i in range(
+                    agent,
+                    cute.size(flat_grid),
+                    cute.arch.block_dim()[0],
+                ):
+                    flat_grid[i] = 0
+                cute.arch.sync_threads()
+                if agent == 0:
+                    flags.mark_action_changed()
+                    flags.reset_not_at_goal()
+
+                r_pref_ext_i8 = cute.make_rmem_tensor(8, cutlass.Int8)
+                cute.autovec_copy(
+                    src=g_pref[timestep, r_pos[0], r_pos[1], agent, None],
+                    dst=r_pref_ext_i8,
+                )
+                r_pref_ext = cute.make_rmem_tensor(8, cutlass.Int32)
+                r_pref_ext.store(r_pref_ext_i8.load().to(cutlass.Int32))
+
+                num_valid = cutlass.Int32(r_pref_ext[7])
+                # does the makespan require movement?
+                can_stand_still = cutlass.Int32(r_pref_ext[6])
+                if num_valid == 0:
+                    flags.mark_makespan_failed()
+
+                # ran out of options -> stand still
+                r_pref_ext[num_valid] = 0
+                num_valid += 1
+
+                act_nr = cutlass.Int32(r_pref_ext[0])
+                next_pref_idx = 1
+
+                priority = rng.random_priority(rng_state)
+                illegal_swap = -1
+
+                iteration += 1
+                cute.arch.sync_threads()
+                while (
+                    flags.check_any_changed_action()
+                    and not flags.check_any_makespan_failed()
+                ):
+                    cute.arch.sync_threads()
+                    if agent == 0:
+                        flags.reset_action_changed()
+                    cute.arch.sync_threads()
+
+                    grid_prio = s_grid[r_pos]
+                    inh_priority, inh_illegal_swap = self._inherit_from(grid_prio)
+                    if grid_prio != 0 and inh_priority > priority:
+                        priority, illegal_swap = inh_priority, inh_illegal_swap
+                        act_nr = cutlass.Int32(r_pref_ext[0])
+                        next_pref_idx = 1
+
+                    if priority & cute.Uint32(0x600) == cute.Uint32(0x400):
+                        # We are an original, need to indicate illegal swap
+                        priority &= cute.Uint32(0xFFFFFC00)
+                        priority |= cute.Uint32(16 + act_nr)
+
+                    act_y, act_x = self._action_lookup(act_nr)
+                    next_pos = (r_pos[0] + act_y, r_pos[1] + act_x)
+                    ptr = cute.local_tile(s_grid, (1, 1), next_pos).iterator
+                    destination_priority = cute.arch.atomic_max(
+                        ptr, priority, sem="relaxed", scope="cta"
+                    )
+                    if priority != destination_priority:
+                        flags.mark_action_changed()
+
+                    if priority < destination_priority or act_nr == illegal_swap:
+                        #    Collision                 or       swap,   next preference
+                        act_nr = cutlass.Int32(r_pref_ext[next_pref_idx])
+                        next_pref_idx += 1
+
+                        if next_pref_idx > num_valid:
+                            # We ran out of actions, must force a change
+                            flags.mark_action_changed()
+                            # We will increase in priority, no longer inheritor
+                            illegal_swap = -1
+
+                            if can_stand_still:
+                                # We are an inheritor, so we need to signal 'backtrack',
+                                # must stand still v.s. others of the same origin.
+                                priority |= cute.Uint32(0x7FF)
+                                act_nr = cutlass.Int32(0)
+                                next_pref_idx = num_valid
+                            else:
+                                high_prio = cutlass.Uint32(
+                                    0xFFE00000
+                                    | (cute.arch.thread_idx()[0] << 11)
+                                    | 16
+                                    | 0x400
+                                )
+                                if priority >= high_prio:
+                                    flags.mark_makespan_failed()
+                                priority = high_prio
+                                act_nr = cutlass.Int32(r_pref_ext[0])
+                                next_pref_idx = 1
+
+                    cute.arch.sync_threads()
+
+                if (r_pos[0] << 16) | r_pos[1] != r_goal:
+                    flags.mark_not_at_goal()
+
+                if deadline.is_elapsed():
+                    flags.mark_makespan_failed()
+                    flags.set_deadline_elapsed()
+
+                cute.arch.sync_threads()
+                act_y, act_x = self._action_lookup(act_nr)
+                r_pos = (r_pos[0] + act_y, r_pos[1] + act_x)
+                g_actions[grid_nr, flags.get_output_side(), timestep, agent] = act_nr
+
+                timestep += 1
+
+            if (
+                agent == 0
+                and not flags.check_any_not_at_goal()
+                and not flags.check_any_makespan_failed()
+            ):
+                side = flags.get_output_side()
+                makespan = timestep - 1
+                other_makespan = g_makespan[grid_nr, 1 - side]
+                if other_makespan < 0 or other_makespan > makespan:  # ty:ignore[unsupported-operator]
+                    g_makespan[grid_nr, side] = makespan  # ty:ignore[invalid-assignment]
+                    g_makespan[grid_nr, 1 - side] = cutlass.Int32(-99)
+                    flags.set_output_side(1 - side)
+
+        if agent == 0 and rng.perf_counter is not None:
+            cute.arch.atomic_add(
+                rng.perf_counter.iterator,  # ty:ignore[invalid-argument-type]
+                cutlass.Int32(iteration),
+                sem="relaxed",
+                scope="gpu",
+            )
+
+    @staticmethod
+    @cute.jit
+    def _inherit_from(grid_prio):
+        prio = grid_prio - 1
+        illegal_swap = 0
+
+        if grid_prio & 0x400 != 0:
+            # We are inheriting from the original, must determine which move is a swap.
+            # We set our 'original' bit to zero and the 'inheritance' bits to 0x3FF
+            prio = (grid_prio ^ 0x400) | 0x3FE
+            original_move = grid_prio & 0b111
+            illegal_swap = cutlass.Int32(1 + ((original_move - 1) ^ 1))
+        else:
+            pass
+            # We are inheriting from an inheritor, swap detection is implied.
+
+        return prio, illegal_swap
+
+    @staticmethod
+    @cute.jit
+    def _action_lookup(action_nr):
+        x, y = 0, 0
+        if action_nr == 1:
+            x = -1
+        if action_nr == 2:
+            x = 1
+        if action_nr == 3:
+            y = -1
+        if action_nr == 4:
+            y = 1
+        return x, y
+
+
+def load_example_tensors() -> tuple[torch.Tensor, ...]:
+    T = 40
+    H = W = 20
+    A = 64
+    grids = cutlass.utils.HardwareInfo().get_device_multiprocessor_count()
+    if A <= 768:
+        grids *= 2 * 768 // A
+
+    problem = torch.load("ex_problem.pt", map_location="cpu")
+    valid_mask = problem["meta"]["valid_mask"][..., 2:].view(T, H, W, 5, A)
+    start = valid_mask[0].any(-2).movedim(-1, 0).nonzero()[:, 1:].to(torch.int16)
+    goal = valid_mask[-1].any(-2).movedim(-1, 0).nonzero()[:, 1:].to(torch.int16)
+    pref = torch.load("samples_empty_map_v1s.pt", map_location="cpu")[1]
+    pref = torch.where(valid_mask, pref[..., 2:].view(T, H, W, 5, A), -torch.inf)
+    pref_ext = torch.full((T, H, W, A, 8), -1, dtype=torch.int8)
+    pref_ext[..., :5] = pref.transpose(-1, -2).argsort(descending=True)
+    pref_ext[..., -1] = valid_mask.to(torch.int8).sum(3)
+    pref_ext[..., -2] = valid_mask[:, :, :, 0].to(torch.int8)
+    actions = torch.full((grids, 2, T, A), -99, dtype=torch.int32)
+    makespan = torch.full((grids, 2), -99, dtype=torch.int32)
+    return (
+        start.contiguous().cuda(),
+        goal.contiguous().cuda(),
+        pref_ext.cuda(),
+        actions.cuda(),
+        makespan.cuda(),
+    )
+
+
+def example():
+    torch_stream = torch.cuda.current_stream()
+    stream = cuda.CUstream(torch_stream.cuda_stream)
+    start, goal, pref, actions, makespan = load_example_tensors()
+    align = 16
+    cu_start = cute.runtime.from_dlpack(start, assumed_align=align)
+    cu_goal = cute.runtime.from_dlpack(goal, assumed_align=align)
+    cu_pref = cute.runtime.from_dlpack(pref, assumed_align=align)
+    cu_actions = cute.runtime.from_dlpack(actions, assumed_align=align)
+    cu_makespan = cute.runtime.from_dlpack(makespan, assumed_align=align)
+    max_makespan = pref.size(0)
+
+    counter = torch.zeros((1,), dtype=torch.int32).cuda()
+    cu_counter = cute.runtime.from_dlpack(counter, assumed_align=align)
+    # 1 iter ~= 2 us
+    max_duration_microseconds = 3000
+    rng = RNG(perf_counter=cu_counter)
+    kernel_args = (
+        cu_start,
+        cu_goal,
+        cu_pref,
+        cu_actions,
+        cu_makespan,
+        max_makespan,
+        max_duration_microseconds,
+        rng,
+        stream,
+    )
+
+    kernel = cute.compile[cute.PtxasOptions("--maxrregcount=40")](
+        PIBTKernel(), *kernel_args
+    )
+    print(f"Starting... ({len(makespan)} PIBT runs)")
+    print("first run")
+    start_time = time.perf_counter()
+    kernel(*kernel_args)
+    torch.cuda.synchronize()
+    print(f"{(time.perf_counter() - start_time) * 1000:.2f}ms")
+    makespan.fill_(-99)
+    actions.fill_(-99)
+    counter.fill_(0)
+    torch.cuda.synchronize()
+    print("second run, timed!")
+    start_time = time.perf_counter()
+    kernel(*kernel_args)
+    torch.cuda.synchronize()
+    print(f"{(time.perf_counter() - start_time) * 1000:.2f}ms")
+    makespan = makespan.flatten(0, 1)
+    actions = actions.flatten(0, 1)
+    print(makespan.shape, makespan)
+    best_idx = torch.where(makespan == -99, torch.inf, makespan).argmin()
+    print(f"{best_idx=} {makespan[best_idx]=}")
+    print(f"{counter.item() / 1e6}M iterations")
+    torch.save(
+        (start, goal, actions, makespan),
+        "ex_solve.pt",
+    )
+
+
+if __name__ == "__main__":
+    example()
+    print("Done")

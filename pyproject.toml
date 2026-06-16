@@ -3,7 +3,7 @@ name = "project"
 version = "0.1.0"
 description = "Add your description here"
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = "==3.12.*"
 dependencies = [
     "einops==0.8.1",
     "h5py>=3.16.0",
@@ -41,6 +41,8 @@ dependencies = [
     "matplotlib>=3.10.9",
     "nvidia-cutlass-dsl[cu13]>=4.4.0 ; sys_platform != 'darwin'",
     "plotly>=6.8.0",
+    "cuda-python==13.2.* ; sys_platform != 'darwin'",
+    "pogema-toolbox",
 ]
 
 [tool.uv.extra-build-dependencies]
@@ -49,3 +51,6 @@ flash-attn = [{ requirement = "torch", match-runtime = true }]
 [tool.uv.extra-build-variables]
 # Adjust down if your machine is low on RAM (This uses up to around 90GB)
 flash-attn = { MAX_JOBS = "8" }
+
+[tool.uv.sources]
+pogema-toolbox = { git = "https://github.com/Cognitive-AI-Systems/pogema-toolbox" }
