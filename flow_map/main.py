@@ -8,6 +8,7 @@ import hydra
 import lightning as L
 import omegaconf
 import plan
+import save_traj_heurs
 import rich.syntax
 import rich.tree
 import torch
@@ -187,6 +188,8 @@ def main(config):
         _train(**kwargs)
     elif config.mode == "plan":
         plan.plan(**kwargs)
+    elif config.mode == "save_traj_heurs":
+        save_traj_heurs.save_traj_heurs(**kwargs)
     else:
         raise ValueError(f"Invalid {config.mode=}")
 

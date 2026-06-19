@@ -1,3 +1,7 @@
 [submodule "distill-lagat"]
 	path = traj-collection/distill-lagat
 	url = https://github.com/proroklab/distill-lagat
+[submodule "baseline_pathfind/lacam3"]
+	path = baseline_pathfind/lacam3
+	url = git@github.com:Kei18/lacam3.git
+	branch = pybind

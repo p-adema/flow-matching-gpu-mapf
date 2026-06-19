@@ -1,3 +1,4 @@
+# WORK IN PROGRESS: it's functional, but not very pretty.
 import time
 from typing import NamedTuple
 
@@ -6,9 +7,12 @@ import cutlass
 import torch
 from cutlass import cute
 
+import dijkstra
+
 
 class RNG(NamedTuple):
     seed: cutlass.Uint64 = cutlass.Uint64(42)
+    # Workaround compiler error, I reported it at https://github.com/NVIDIA/cutlass/issues/3312
     splitmix_0: cutlass.Uint64 = cutlass.Uint64(0x9E3779B97F4A7C15)
     splitmix_1: cutlass.Uint64 = cutlass.Uint64(0xBF58476D1CE4E5B9)
     splitmix_2: cutlass.Uint64 = cutlass.Uint64(0x94D049BB133111EB)
@@ -100,6 +104,20 @@ class Flags(NamedTuple):
     def set_output_side(self, side: cutlass.Int32 | int):
         self.inner[4] = cutlass.Int32(side)
 
+    def reset_cost(self):
+        self.inner[5] = cutlass.Int32(0)
+
+    def add_cost(self, cost: int):
+        cute.arch.atomic_add(
+            self.inner.iterator + 5,  # ty:ignore[unsupported-operator]
+            cutlass.Int32(cost),
+            sem="relaxed",
+            scope="cta",
+        )
+
+    def read_sum_of_cost(self):
+        return self.inner[5]
+
 
 class Deadline(NamedTuple):
     deadline_time_nanoseconds: cutlass.Int64
@@ -126,17 +144,19 @@ class PIBTKernel:
         goal: cute.Tensor,  # [A, 2]
         pref: cute.Tensor,  # [T, H, W, A, 5]
         actions: cute.Tensor,  # [N, 2, T, A]
-        makespan: cute.Tensor,  # [N, 2]
+        costs: cute.Tensor,  # [N, 2]
         max_makespan: cutlass.Int32,  # == T, just dynamic to prevent unrolling
         max_duration_microseconds: cutlass.Int64,
         rng: RNG,
         stream: cuda.CUstream,
     ):
-        print(f"{start=}")
-        print(f"{goal=}")
-        print(f"{pref=}")
-        print(f"{actions=}")
-        print(f"{makespan=}")
+        if cutlass.const_expr(cute.size(start, mode=[0]) > 1024):
+            raise ValueError("Too many agents, can't handle more than 1024 agents")
+        if cutlass.const_expr(cute.size(pref, mode=[1]) >= 2**16):
+            raise ValueError("Too tall map, height can't fit in u16")
+        if cutlass.const_expr(cute.size(pref, mode=[2]) >= 2**16):
+            raise ValueError("Too wide map, width can't fit in u16")
+
         N = cute.size(actions, mode=[0])
         A = cute.size(pref, mode=[3])
 
@@ -145,7 +165,7 @@ class PIBTKernel:
             goal,
             pref,
             actions,
-            makespan,
+            costs,
             max_makespan,
             max_duration_microseconds,
             rng,
@@ -162,7 +182,7 @@ class PIBTKernel:
         g_goal: cute.Tensor,  # [A, 2]
         g_pref: cute.Tensor,  # [T, H, W, A, 5]
         g_actions: cute.Tensor,  # [N, 2, T, A]
-        g_makespan: cute.Tensor,  # [N, 2]
+        g_costs: cute.Tensor,  # [N, 2]
         max_makespan: cutlass.Int32,
         max_duration_microseconds: cutlass.Int64,
         rng: RNG,
@@ -185,13 +205,14 @@ class PIBTKernel:
         rng_state = rng.init_state()
         flags = Flags.new_in(alloc)
 
-        iteration = 0
         cute.arch.sync_threads()
         while not flags.check_any_deadline_elapsed():
             timestep = 0
+            cost = 0
             if agent == 0:
                 flags.mark_not_at_goal()
                 flags.reset_makespan_failed()
+                flags.reset_cost()
 
             cute.arch.sync_threads()
             r_pos = (cutlass.Int32(r_start[0]), cutlass.Int32(r_start[1]))
@@ -218,18 +239,16 @@ class PIBTKernel:
                     src=g_pref[timestep, r_pos[0], r_pos[1], agent, None],
                     dst=r_pref_ext_i8,
                 )
-                r_pref_ext = cute.make_rmem_tensor(8, cutlass.Int32)
-                r_pref_ext.store(r_pref_ext_i8.load().to(cutlass.Int32))
-
-                num_valid = cutlass.Int32(r_pref_ext[7])
+                num_valid = cutlass.Int32(r_pref_ext_i8[7])
                 # does the makespan require movement?
-                can_stand_still = cutlass.Int32(r_pref_ext[6])
+                can_stand_still = cutlass.Int32(r_pref_ext_i8[6])
+                r_pref_ext = cute.make_rmem_tensor(6, cutlass.Int32)
+                for i in cutlass.range_constexpr(5):  # ty:ignore[not-iterable]
+                    r_pref_ext[i] = cutlass.Int32(r_pref_ext_i8[i])
+                r_pref_ext[num_valid] = 0
+
                 if num_valid == 0:
                     flags.mark_makespan_failed()
-
-                # ran out of options -> stand still
-                r_pref_ext[num_valid] = 0
-                num_valid += 1
 
                 act_nr = cutlass.Int32(r_pref_ext[0])
                 next_pref_idx = 1
@@ -237,7 +256,6 @@ class PIBTKernel:
                 priority = rng.random_priority(rng_state)
                 illegal_swap = -1
 
-                iteration += 1
                 cute.arch.sync_threads()
                 while (
                     flags.check_any_changed_action()
@@ -302,6 +320,7 @@ class PIBTKernel:
                     cute.arch.sync_threads()
 
                 if (r_pos[0] << 16) | r_pos[1] != r_goal:
+                    cost = timestep + 1
                     flags.mark_not_at_goal()
 
                 if deadline.is_elapsed():
@@ -316,25 +335,30 @@ class PIBTKernel:
                 timestep += 1
 
             if (
-                agent == 0
-                and not flags.check_any_not_at_goal()
+                not flags.check_any_not_at_goal()
                 and not flags.check_any_makespan_failed()
             ):
-                side = flags.get_output_side()
-                makespan = timestep - 1
-                other_makespan = g_makespan[grid_nr, 1 - side]
-                if other_makespan < 0 or other_makespan > makespan:  # ty:ignore[unsupported-operator]
-                    g_makespan[grid_nr, side] = makespan  # ty:ignore[invalid-assignment]
-                    g_makespan[grid_nr, 1 - side] = cutlass.Int32(-99)
-                    flags.set_output_side(1 - side)
+                warp_cost = cute.arch.warp_redux_sync(cost, "add")
+                if agent % 32 == 0:
+                    flags.add_cost(warp_cost)
+                cute.arch.sync_threads()
 
-        if agent == 0 and rng.perf_counter is not None:
-            cute.arch.atomic_add(
-                rng.perf_counter.iterator,  # ty:ignore[invalid-argument-type]
-                cutlass.Int32(iteration),
-                sem="relaxed",
-                scope="gpu",
-            )
+                if agent == 0:
+                    if rng.perf_counter is not None:
+                        cute.arch.atomic_add(
+                            rng.perf_counter.iterator,  # ty:ignore[invalid-argument-type]
+                            cutlass.Int32(1),
+                            sem="relaxed",
+                            scope="gpu",
+                        )
+
+                    side = flags.get_output_side()
+                    sum_of_cost = flags.read_sum_of_cost()
+                    other_soc = g_costs[grid_nr, 1 - side]
+                    if other_soc < 0 or other_soc > sum_of_cost:  # ty:ignore[unsupported-operator]
+                        g_costs[grid_nr, side] = sum_of_cost  # ty:ignore[invalid-assignment]
+                        g_costs[grid_nr, 1 - side] = cutlass.Int32(-99)
+                        flags.set_output_side(1 - side)
 
     @staticmethod
     @cute.jit
@@ -369,7 +393,7 @@ class PIBTKernel:
         return x, y
 
 
-def load_example_tensors() -> tuple[torch.Tensor, ...]:
+def load_example_preferences(flow_heur: bool = True) -> tuple[torch.Tensor, ...]:
     T = 40
     H = W = 20
     A = 64
@@ -381,46 +405,72 @@ def load_example_tensors() -> tuple[torch.Tensor, ...]:
     valid_mask = problem["meta"]["valid_mask"][..., 2:].view(T, H, W, 5, A)
     start = valid_mask[0].any(-2).movedim(-1, 0).nonzero()[:, 1:].to(torch.int16)
     goal = valid_mask[-1].any(-2).movedim(-1, 0).nonzero()[:, 1:].to(torch.int16)
-    pref = torch.load("samples_empty_map_v1s.pt", map_location="cpu")[1]
-    pref = torch.where(valid_mask, pref[..., 2:].view(T, H, W, 5, A), -torch.inf)
-    pref_ext = torch.full((T, H, W, A, 8), -1, dtype=torch.int8)
-    pref_ext[..., :5] = pref.transpose(-1, -2).argsort(descending=True)
-    pref_ext[..., -1] = valid_mask.to(torch.int8).sum(3)
-    pref_ext[..., -2] = valid_mask[:, :, :, 0].to(torch.int8)
+    if flow_heur:
+        pref = torch.load("samples_empty_map_v1s.pt", map_location="cpu")[0]
+        pref = torch.where(valid_mask, pref[..., 2:].view(T, H, W, 5, A), -torch.inf)
+        pref_ext = torch.full((T, H, W, A, 8), -1, dtype=torch.int8)
+        pref_ext[..., :5] = pref.transpose(-1, -2).argsort(descending=True)
+        pref_ext[..., -1] = valid_mask.to(torch.int8).sum(3)
+        pref_ext[..., -2] = valid_mask[:, :, :, 0].to(torch.int8)
+    else:
+        is_free = valid_mask[:, :, :, 0, :].any(-1).any(0)
+        dist = dijkstra.dijkstra(is_free)
+        pref_ext = dijkstra.single_agent_preferences(dist, goal.int())
+        pref_ext = pref_ext.expand(T, -1, -1, -1, -1)
+
     actions = torch.full((grids, 2, T, A), -99, dtype=torch.int32)
-    makespan = torch.full((grids, 2), -99, dtype=torch.int32)
+    costs = torch.full((grids, 2), -99, dtype=torch.int32)
     return (
         start.contiguous().cuda(),
         goal.contiguous().cuda(),
         pref_ext.cuda(),
         actions.cuda(),
-        makespan.cuda(),
+        costs.cuda(),
     )
+
+
+def load_specific_preferences(path: str) -> tuple[torch.Tensor, ...]:
+    vals = torch.load(path, weights_only=True, map_location="cuda")
+    start, goal, pref = vals["start"], vals["goal"], vals["pref"]
+    start = start[:64]
+    goal = goal[:64]
+    pref = pref[..., :64, :]
+    print(start.shape, goal.shape, pref.shape)
+    B, T, H, W, A, _8 = pref.shape
+    grids = cutlass.utils.HardwareInfo().get_device_multiprocessor_count()
+    if A <= 768:
+        grids *= 2 * 768 // A
+    actions = torch.full((grids, 2, T, A), -99, dtype=torch.int32).cuda()
+    costs = torch.full((grids, 2), -99, dtype=torch.int32).cuda()
+    return start, goal, pref[6], actions, costs
 
 
 def example():
     torch_stream = torch.cuda.current_stream()
     stream = cuda.CUstream(torch_stream.cuda_stream)
-    start, goal, pref, actions, makespan = load_example_tensors()
+    # start, goal, pref, actions, costs = load_example_preferences(flow_heur=True)
+    path = "/home/peter/uva/plan-proj/flow_map/outputs/planning-train/2026.06.19/220641/samples/1/4.pt"  # noqa: E501
+    start, goal, pref, actions, costs = load_specific_preferences(path)
+
     align = 16
     cu_start = cute.runtime.from_dlpack(start, assumed_align=align)
     cu_goal = cute.runtime.from_dlpack(goal, assumed_align=align)
     cu_pref = cute.runtime.from_dlpack(pref, assumed_align=align)
     cu_actions = cute.runtime.from_dlpack(actions, assumed_align=align)
-    cu_makespan = cute.runtime.from_dlpack(makespan, assumed_align=align)
+    cu_costs = cute.runtime.from_dlpack(costs, assumed_align=align)
     max_makespan = pref.size(0)
 
     counter = torch.zeros((1,), dtype=torch.int32).cuda()
     cu_counter = cute.runtime.from_dlpack(counter, assumed_align=align)
     # 1 iter ~= 2 us
-    max_duration_microseconds = 3000
+    max_duration_microseconds = 1000_000
     rng = RNG(perf_counter=cu_counter)
     kernel_args = (
         cu_start,
         cu_goal,
         cu_pref,
         cu_actions,
-        cu_makespan,
+        cu_costs,
         max_makespan,
         max_duration_microseconds,
         rng,
@@ -430,13 +480,13 @@ def example():
     kernel = cute.compile[cute.PtxasOptions("--maxrregcount=40")](
         PIBTKernel(), *kernel_args
     )
-    print(f"Starting... ({len(makespan)} PIBT runs)")
+    print(f"Starting... ({len(costs)} PIBT runs)")
     print("first run")
     start_time = time.perf_counter()
     kernel(*kernel_args)
     torch.cuda.synchronize()
     print(f"{(time.perf_counter() - start_time) * 1000:.2f}ms")
-    makespan.fill_(-99)
+    costs.fill_(-99)
     actions.fill_(-99)
     counter.fill_(0)
     torch.cuda.synchronize()
@@ -445,14 +495,14 @@ def example():
     kernel(*kernel_args)
     torch.cuda.synchronize()
     print(f"{(time.perf_counter() - start_time) * 1000:.2f}ms")
-    makespan = makespan.flatten(0, 1)
+    costs = costs.flatten(0, 1)
     actions = actions.flatten(0, 1)
-    print(makespan.shape, makespan)
-    best_idx = torch.where(makespan == -99, torch.inf, makespan).argmin()
-    print(f"{best_idx=} {makespan[best_idx]=}")
-    print(f"{counter.item() / 1e6}M iterations")
+    print(costs.shape, costs)
+    best_idx = torch.where(costs == -99, torch.inf, costs).argmin()
+    print(f"{best_idx=} {costs[best_idx]=}")
+    print(f"{counter.item() / 1e3}K iterations")
     torch.save(
-        (start, goal, actions, makespan),
+        (start, goal, actions, costs),
         "ex_solve.pt",
     )
 
