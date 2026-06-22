@@ -1,6 +1,20 @@
-import lacam3.build.bindings.lacam as lacam
+import pathlib
+
 import torch
-import numpy as np
+
+
+def get_lacam():
+    pathlib.Path("lacam3/__init__.py").touch(exist_ok=True)
+    try:
+        import lacam3.build.bindings.lacam  # ty:ignore[unresolved-import]
+    except ImportError as e:
+        e.add_note("Might need to run `cmake -B build` and `make -C build -j4` first")
+        raise
+
+    return lacam3.build.bindings.lacam
+
+
+lacam = get_lacam()
 
 
 def load_example():
@@ -19,15 +33,18 @@ def load_example():
 
 def parse_solution(solution: list):
     actions = torch.asarray(solution, dtype=torch.int32).diff(dim=1)
-    lookup = torch.tensor([
-        [0, 0],
-        [-1, 0],
-        [1, 0],
-        [0, -1],
-        [0, 1],
-    ], dtype=torch.int32).view(5, 1, 1, 2)
+    lookup = torch.tensor(
+        [
+            [0, 0],
+            [-1, 0],
+            [1, 0],
+            [0, -1],
+            [0, 1],
+        ],
+        dtype=torch.int32,
+    ).view(5, 1, 1, 2)
     act_id = (actions == lookup).all(-1).to(torch.uint8).argmax(0)
-    return act_id.transpose(0, 1).unsqueeze(0)
+    return act_id.transpose(0, 1)
 
 
 def example():
@@ -41,10 +58,10 @@ def example():
     actions = parse_solution(solution)
     torch.save(
         (torch.asarray(start), torch.asarray(goal), actions, torch.tensor([-1])),
-        "ex_lacam_solution.pt"
+        "ex_lacam_solution.pt",
     )
     print("solved with timelimit", timelimit)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     example()

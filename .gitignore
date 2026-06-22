@@ -1,5 +1,7 @@
 outputs
-scratch.ipynb
+*.ipynb
+!plots.ipynb
+pathfind/scores
 tmp*
 .idea
 

@@ -43,6 +43,7 @@ dependencies = [
     "plotly>=6.8.0",
     "cuda-python==13.2.* ; sys_platform != 'darwin'",
     "pogema-toolbox",
+    "altair>=5.4.0",
 ]
 
 [tool.uv.extra-build-dependencies]

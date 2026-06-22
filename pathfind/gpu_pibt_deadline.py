@@ -31,26 +31,34 @@ class RNG(NamedTuple):
         return state
 
     @cute.jit
-    def random_priority(self, state: cute.Tensor) -> cutlass.Uint32:
+    def random_priority(
+        self, state: cute.Tensor, dst: cutlass.Int32 | None
+    ) -> cutlass.Uint32:
+        def rotl(x, k: int, width: int = 64):
+            return (x << k) | (x >> (width - k))  # ty:ignore[unsupported-operator]
+
         if state[2] == 0:
-
-            def rotl(x: cutlass.Uint64, k: int) -> cutlass.Uint64:
-                return (x << k) | (x >> (64 - k))  # ty:ignore[unsupported-operator]
-
             s0, s1 = state[0], state[1]
             state[2] = rotl(s0 + s1, 17) + s0  # ty:ignore[unsupported-operator]
             s1 ^= s0  # ty:ignore[unsupported-operator]
             state[0] = rotl(s0, 49) ^ s1 ^ (s1 << 21)  # ty:ignore[unsupported-operator, invalid-argument-type]
             state[1] = rotl(s1, 28)
 
+        if cutlass.const_expr(dst is not None):
+            log_distance = cute.math.log2(cutlass.Float32(dst + 1), fastmath=True)  # ty:ignore[unsupported-operator]
+            dist_bits = min(cutlass.Int32(log_distance), 0b111)
+            prio = (dist_bits << 8) | (state[2] & 0b111_1111_1111)  # ty:ignore[unsupported-operator, unsupported-operator]
+        else:
+            prio = state[2] & 0b111_1111_1111  # ty:ignore[unsupported-operator]
+
         # 0x7FF is reserved for trailing max makespan (must move) priority
-        eps = min(state[2] & 0x7FF, 0x7FE)  # ty:ignore[unsupported-operator]
+        prio = min(prio, 0x7FE)
 
         state[2] >>= 16  # ty:ignore[unsupported-operator]
 
         # 11 bits for random prio, 10 bits for agent nr, 11 bits for inheritance
         return cutlass.Uint32(
-            (eps << 21) | (cute.arch.thread_idx()[0] << 11) | 16 | 0x400
+            (prio << 21) | (cute.arch.thread_idx()[0] << 11) | 16 | 0x400
         )
 
 
@@ -149,6 +157,7 @@ class PIBTKernel:
         max_duration_microseconds: cutlass.Int64,
         rng: RNG,
         stream: cuda.CUstream,
+        prioritize_goal_distance: cutlass.Constexpr[bool] = False  # ty:ignore[invalid-parameter-default]
     ):
         if cutlass.const_expr(cute.size(start, mode=[0]) > 1024):
             raise ValueError("Too many agents, can't handle more than 1024 agents")
@@ -156,7 +165,6 @@ class PIBTKernel:
             raise ValueError("Too tall map, height can't fit in u16")
         if cutlass.const_expr(cute.size(pref, mode=[2]) >= 2**16):
             raise ValueError("Too wide map, width can't fit in u16")
-
         N = cute.size(actions, mode=[0])
         A = cute.size(pref, mode=[3])
 
@@ -169,6 +177,7 @@ class PIBTKernel:
             max_makespan,
             max_duration_microseconds,
             rng,
+            prioritize_goal_distance,
         ).launch(
             grid=(N, 1, 1),  # persistent kernels
             block=(A, 1, 1),  # number of threads
@@ -186,6 +195,7 @@ class PIBTKernel:
         max_makespan: cutlass.Int32,
         max_duration_microseconds: cutlass.Int64,
         rng: RNG,
+        prioritize_goal_distance: cutlass.Constexpr[bool]
     ):
         deadline = Deadline.set(max_duration_microseconds)
 
@@ -253,7 +263,12 @@ class PIBTKernel:
                 act_nr = cutlass.Int32(r_pref_ext[0])
                 next_pref_idx = 1
 
-                priority = rng.random_priority(rng_state)
+                if cutlass.const_expr(prioritize_goal_distance):
+                    dst = abs(r_pos[0] - (r_goal >> 16))  # ty:ignore[unsupported-operator]
+                    dst += abs(r_pos[1] - (r_goal & 0x0000_FFFF))  # ty:ignore[unsupported-operator]
+                else:
+                    dst = None
+                priority = rng.random_priority(rng_state, dst=dst)
                 illegal_swap = -1
 
                 cute.arch.sync_threads()
@@ -344,7 +359,7 @@ class PIBTKernel:
                 cute.arch.sync_threads()
 
                 if agent == 0:
-                    if rng.perf_counter is not None:
+                    if cutlass.const_expr(rng.perf_counter is not None):
                         cute.arch.atomic_add(
                             rng.perf_counter.iterator,  # ty:ignore[invalid-argument-type]
                             cutlass.Int32(1),
@@ -429,28 +444,37 @@ def load_example_preferences(flow_heur: bool = True) -> tuple[torch.Tensor, ...]
     )
 
 
-def load_specific_preferences(path: str) -> tuple[torch.Tensor, ...]:
+def load_specific_preferences(
+    path: str, flow_heur: bool = True
+) -> tuple[torch.Tensor, ...]:
     vals = torch.load(path, weights_only=True, map_location="cuda")
-    start, goal, pref = vals["start"], vals["goal"], vals["pref"]
-    start = start[:64]
-    goal = goal[:64]
-    pref = pref[..., :64, :]
-    print(start.shape, goal.shape, pref.shape)
-    B, T, H, W, A, _8 = pref.shape
+    start, goal, pref = vals["start"], vals["goal"], vals["pref"][0]
+    dist = torch.abs(start - goal)
+    print(f"Makespan LB = {dist.max()}, SoC LB = {dist.sum()}")
+    # start = start[:64]
+    # goal = goal[:64]
+    # pref = pref[..., :64, :]
+    # print(start.shape, goal.shape, pref.shape)
+    T, H, W, A, _8 = pref.shape
+    if not flow_heur:
+        is_free = torch.load("maps/empty-room.pt")
+        dist = dijkstra.dijkstra(is_free)
+        pref = dijkstra.single_agent_preferences(dist, goal.cpu().int())
+        pref = pref.expand(T, -1, -1, -1, -1).cuda()
     grids = cutlass.utils.HardwareInfo().get_device_multiprocessor_count()
     if A <= 768:
         grids *= 2 * 768 // A
     actions = torch.full((grids, 2, T, A), -99, dtype=torch.int32).cuda()
     costs = torch.full((grids, 2), -99, dtype=torch.int32).cuda()
-    return start, goal, pref[6], actions, costs
+    return start, goal, pref, actions, costs
 
 
 def example():
     torch_stream = torch.cuda.current_stream()
     stream = cuda.CUstream(torch_stream.cuda_stream)
     # start, goal, pref, actions, costs = load_example_preferences(flow_heur=True)
-    path = "/home/peter/uva/plan-proj/flow_map/outputs/planning-train/2026.06.19/220641/samples/1/4.pt"  # noqa: E501
-    start, goal, pref, actions, costs = load_specific_preferences(path)
+    path = "samples/empty-room/1/0.pt"  # noqa: E501
+    start, goal, pref, actions, costs = load_specific_preferences(path, flow_heur=False)
 
     align = 16
     cu_start = cute.runtime.from_dlpack(start, assumed_align=align)
@@ -463,7 +487,7 @@ def example():
     counter = torch.zeros((1,), dtype=torch.int32).cuda()
     cu_counter = cute.runtime.from_dlpack(counter, assumed_align=align)
     # 1 iter ~= 2 us
-    max_duration_microseconds = 1000_000
+    max_duration_microseconds = 200
     rng = RNG(perf_counter=cu_counter)
     kernel_args = (
         cu_start,
@@ -478,7 +502,7 @@ def example():
     )
 
     kernel = cute.compile[cute.PtxasOptions("--maxrregcount=40")](
-        PIBTKernel(), *kernel_args
+        PIBTKernel(), *kernel_args, True
     )
     print(f"Starting... ({len(costs)} PIBT runs)")
     print("first run")

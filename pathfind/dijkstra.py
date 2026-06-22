@@ -27,8 +27,9 @@ def dijkstra(is_free: torch.Tensor) -> torch.Tensor:
 
         dist = new_dist
 
+
 def single_agent_preferences(dist: torch.Tensor, goals: torch.Tensor):
-    """ int[Hstart, Wstart, Hend, Wend], int[Agents, 2] -> int8[H, W, Agents, 8]"""
+    """int[Hstart, Wstart, Hend, Wend], int[Agents, 2] -> int8[H, W, Agents, 8]"""
     H, W = dist.shape[:2]
     A = goals.shape[0]
     ag_dist = dist[:, :, goals[:, 0], goals[:, 1]]
@@ -46,7 +47,26 @@ def single_agent_preferences(dist: torch.Tensor, goals: torch.Tensor):
 
     return pref_ext
 
-if __name__ == "__main__":
+
+def cached_agent_preferences(dist: torch.Tensor) -> torch.Tensor:
+    """int[Hstart, Wstart, Hend, Wend] -> int8[H, W, Hend, Wend, 8]"""
+    H, W = dist.shape[:2]
+    assert dist.shape == (H, W, H, W), f"{dist.shape=}"
+    heur = torch.full((H, W, H, W, 5), 2, dtype=torch.int32)
+    heur[:, :, :, :, 0].fill_(0)
+    heur[1:, :, :, :, 1] = dist[:-1] - dist[1:]
+    heur[:-1, :, :, :, 2] = dist[1:] - dist[:-1]
+    heur[:, 1:, :, :, 3] = dist[:, :-1] - dist[:, 1:]
+    heur[:, :-1, :, :, 4] = dist[:, 1:] - dist[:, :-1]
+    pref_ext = torch.full((H, W, H, W, 8), -1, dtype=torch.int8)
+    pref_ext[..., :5] = heur.argsort()
+    pref_ext[..., -1] = (heur < 2).to(torch.int8).sum(4)
+    pref_ext[..., -2] = 1
+
+    return pref_ext
+
+
+def example():
     ex_mask = torch.tensor(
         [
             [True, False, True],
@@ -57,8 +77,10 @@ if __name__ == "__main__":
     )
     ex_dist = dijkstra(ex_mask)
     print(ex_dist)
-    ex_goals = torch.tensor([
-        [0, 2]
-    ], dtype=torch.int32)
+    ex_goals = torch.tensor([[0, 2]], dtype=torch.int32)
     ex_pref = single_agent_preferences(ex_dist, ex_goals)
     print(ex_pref)
+
+
+if __name__ == "__main__":
+    example()
